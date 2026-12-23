@@ -1,0 +1,140 @@
+# managers.txt - package manager commands for PackageManager.ps1
+#
+# Each [section] is one package manager.
+# Keys:
+#   enabled   = true or false (default true)
+#   format    = how to read the list output. One of:
+#                 npmjson   - JSON with a "dependencies" object (npm ls --json)
+#                 pnpmjson  - JSON array with "dependencies" objects (pnpm list --json)
+#                 pipxjson  - JSON with a "venvs" object (pipx list --json)
+#                 treeat    - tree lines like "name@version" (bun pm ls)
+#                 uvtext    - lines like "name v1.2.3" (uv tool list)
+#                 cargo     - lines like "name v1.2.3:" (cargo install --list)
+#                 gem       - lines like "name (1.2.3)" (gem list)
+#                 winget    - fixed-width table with Name, Id, Version columns
+#                 spaces    - table where columns are separated by 2+ spaces (scoop list)
+#   list      = command that prints installed packages
+#   update    = command to update one package. {name} = package name, {id} = package id
+#   uninstall = command to remove one package. {name} = package name, {id} = package id
+#   fallback  = optional. Folder path(s) to read packages from when the command
+#               is not on PATH. Use ; between paths. Wildcards * are allowed.
+#               Works for node_modules folders with package.json (npm, pnpm, bun),
+#               pipx venvs (pipx_metadata.json), uv tools (uv-receipt.toml),
+#               gem folders named like name-version, the cargo home folder
+#               (.crates2.json), the dotnet .store folder, the scoop apps
+#               folder, and the winget Packages folder.
+#   fallbackcmd = optional. Full path to the manager command (or a ; list with
+#               * wildcards). When the command is not on PATH, the script uses
+#               this path to run update and uninstall for fallback entries.
+#   folder    = optional. Folder path(s) to read packages from directly, with
+#               no command and no PATH check. Use ; and * wildcards.
+#               For caches like npx: entries are read-only (no update or
+#               uninstall commands).
+#
+# Commands run in PowerShell. The script skips a manager when its command
+# (the section name) is not on PATH, or when no list command is set.
+
+[npm]
+enabled = true
+format = npmjson
+list = npm ls -g --depth=0 --json
+update = npm update -g "{name}"
+uninstall = npm uninstall -g "{name}"
+fallback = %APPDATA%\npm\node_modules
+fallbackcmd = %ProgramFiles%\nodejs\npm.cmd;%APPDATA%\npm\npm.cmd
+
+[bun]
+enabled = true
+format = treeat
+list = bun pm ls -g
+update = bun update -g "{name}"
+uninstall = bun remove -g "{name}"
+fallback = %USERPROFILE%\.bun\install\global\node_modules
+fallbackcmd = %USERPROFILE%\.bun\bin\bun.exe
+
+# irx: enabled with the generic table format (spaces). If the real irx list
+# output looks different, change the format or the commands below.
+[irx]
+enabled = true
+format = spaces
+list = irx list
+update = irx update "{name}"
+uninstall = irx uninstall "{name}"
+
+[pnpm]
+enabled = true
+format = pnpmjson
+list = pnpm list -g --depth 0 --json
+update = pnpm update -g "{name}"
+uninstall = pnpm remove -g "{name}"
+fallback = %LOCALAPPDATA%\pnpm\global\*\node_modules;%APPDATA%\pnpm\global\*\node_modules
+fallbackcmd = %LOCALAPPDATA%\pnpm\pnpm.exe;%APPDATA%\npm\pnpm.cmd
+
+[pipx]
+enabled = true
+format = pipxjson
+list = pipx list --json
+update = pipx upgrade "{name}"
+uninstall = pipx uninstall "{name}"
+fallback = %USERPROFILE%\.local\pipx\venvs
+fallbackcmd = %USERPROFILE%\AppData\Roaming\Python\Python*\Scripts\pipx.exe;%LOCALAPPDATA%\Programs\Python\Python*\Scripts\pipx.exe;C:\Python*\Scripts\pipx.exe;%USERPROFILE%\.local\bin\pipx.exe
+
+[uv]
+enabled = true
+format = uvtext
+list = uv tool list
+update = uv tool upgrade "{name}"
+uninstall = uv tool uninstall "{name}"
+fallback = %APPDATA%\uv\tools
+fallbackcmd = %USERPROFILE%\.local\bin\uv.exe;%USERPROFILE%\.cargo\bin\uv.exe;%APPDATA%\Python\Scripts\uv.exe
+
+[cargo]
+enabled = true
+format = cargo
+list = cargo install --list
+update = cargo install "{name}"
+uninstall = cargo uninstall "{name}"
+fallback = %USERPROFILE%\.cargo
+fallbackcmd = %USERPROFILE%\.cargo\bin\cargo.exe
+
+[gem]
+enabled = true
+format = gem
+list = gem list
+update = gem update "{name}"
+uninstall = gem uninstall "{name}"
+fallback = C:\Ruby*\lib\ruby\gems\*\gems;%USERPROFILE%\.gem\ruby\*\gems;%LOCALAPPDATA%\Gem\gems\*\gems
+fallbackcmd = C:\Ruby*\bin\gem.cmd;C:\Ruby*\bin\gem.bat
+
+[dotnet]
+enabled = true
+format = spaces
+list = dotnet tool list -g
+update = dotnet tool update -g "{name}"
+uninstall = dotnet tool uninstall -g "{name}"
+fallback = %USERPROFILE%\.dotnet\tools\.store
+fallbackcmd = %ProgramFiles%\dotnet\dotnet.exe
+
+[winget]
+enabled = true
+format = winget
+list = winget list --disable-interactivity --accept-source-agreements
+update = winget upgrade --id "{id}" --exact --disable-interactivity --accept-package-agreements --accept-source-agreements
+uninstall = winget uninstall --id "{id}" --exact --disable-interactivity
+fallback = %LOCALAPPDATA%\Microsoft\WinGet\Packages
+fallbackcmd = %LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe
+
+[scoop]
+enabled = true
+format = spaces
+list = scoop list
+update = scoop update "{name}"
+uninstall = scoop uninstall "{name}"
+fallback = %USERPROFILE%\scoop\apps
+fallbackcmd = %USERPROFILE%\scoop\shims\scoop.cmd;%USERPROFILE%\scoop\apps\scoop\current\bin\scoop.ps1
+
+# npx: shows packages in the npx cache. These are cached downloads, not real
+# installs. They are read-only here: no update or uninstall commands.
+[npx]
+enabled = true
+folder = %LOCALAPPDATA%\npm-cache\_npx\*\node_modules
