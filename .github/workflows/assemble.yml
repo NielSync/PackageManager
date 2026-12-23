@@ -20,7 +20,7 @@ jobs:
               files = sorted(glob.glob('_parts/' + prefix + '.*'))
               if not files:
                   return False
-              text = ''.join(open(f).read().strip() for f in files)
+              text = ''.join(''.join(open(f).read().split()) for f in files)
               data = base64.b64decode(text)
               open(out, 'wb').write(data)
               print('wrote', out, len(data))
