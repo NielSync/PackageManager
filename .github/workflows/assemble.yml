@@ -15,8 +15,8 @@ jobs:
       - name: Join parts
         run: |
           python3 - <<'EOF'
-          import glob, base64, os
-          def join(prefix, out, decode):
+          import glob, base64
+          def join(prefix, out):
               files = sorted(glob.glob('_parts/' + prefix + '.*'))
               if not files:
                   return False
@@ -25,13 +25,17 @@ jobs:
               open(out, 'wb').write(data)
               print('wrote', out, len(data))
               return True
-          join('ps1', 'PackageManager.ps1', True)
-          join('lic', 'LICENSE', True)
-          join('zip', 'PackageManager.zip', True)
+          join('ps1', 'PackageManager.ps1')
+          join('lic', 'LICENSE')
+          join('zip', '/tmp/PackageManager.zip')
           EOF
           git config user.name NielSync
           git config user.email nielsync@gmail.com
           git rm -r -q _parts
-          git add -A
+          git add PackageManager.ps1 LICENSE
           git commit -m "Join file parts [skip ci]" || true
           git push
+      - name: Upload zip to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload v1.0.0 /tmp/PackageManager.zip --repo NielSync/PackageManager --clobber
