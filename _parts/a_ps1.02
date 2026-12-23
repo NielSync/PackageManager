@@ -1,0 +1,200 @@
+            $out += New-PackageInfo -Name $Matches[1] -Version $Matches[2]
+        }
+    }
+    return $out
+}
+
+function ConvertFrom-GemList {
+    param([string[]]$Lines)
+    $out = @()
+    foreach ($line in $Lines) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        # package line looks like "bundler (2.4.10, default: 2.4.10)"
+        if ($line -match '^\s*(\S+)\s+\(([^)]+)\)\s*$') {
+            $name = $Matches[1]
+            $ver = @($Matches[2] -split ',')[0]
+            $ver = ($ver -replace '^\s*default:\s*', '').Trim()
+            $out += New-PackageInfo -Name $name -Version $ver
+        }
+    }
+    return $out
+}
+
+function ConvertFrom-SpacesTable {
+    param([string[]]$Lines)
+    $out = @()
+    # use the last separator line, so text above the table (like the
+    # .NET first-run banner) does not break the parse
+    $sep = -1
+    for ($k = 0; $k -lt $Lines.Count; $k++) {
+        if ($Lines[$k] -match '^\s*-{3,}') { $sep = $k }
+    }
+    if ($sep -lt 0 -or ($sep + 1) -ge $Lines.Count) { return $out }
+
+    for ($j = $sep + 1; $j -lt $Lines.Count; $j++) {
+        $t = $Lines[$j].Trim()
+        if ($t.Length -eq 0) { continue }
+        $parts = @($t -split '\s{2,}')
+        if ($parts.Count -lt 2) { continue }
+        if ([string]::IsNullOrWhiteSpace($parts[0])) { continue }
+        if ([string]::IsNullOrWhiteSpace($parts[1])) { continue }
+        $out += New-PackageInfo -Name $parts[0] -Version $parts[1]
+    }
+    return $out
+}
+
+function ConvertFrom-WingetTable {
+    param([string[]]$Lines)
+    $out = @()
+    $sep = -1
+    for ($k = 0; $k -lt $Lines.Count; $k++) {
+        if ($Lines[$k] -match '^-{3,}') { $sep = $k; break }
+    }
+    if ($sep -lt 1) { return $out }
+
+    $header = $Lines[$sep - 1]
+    $tokens = [regex]::Matches($header, '\S+')
+    if ($tokens.Count -lt 3) { return $out }
+
+    $idxName = 0
+    $idxId = 1
+    $idxVer = 2
+    for ($t = 0; $t -lt $tokens.Count; $t++) {
+        $w = $tokens[$t].Value
+        if ($w -eq 'Name') { $idxName = $t }
+        elseif ($w -eq 'Id') { $idxId = $t }
+        elseif ($w -eq 'Version') { $idxVer = $t }
+    }
+
+    $starts = @()
+    foreach ($m in $tokens) { $starts += $m.Index }
+
+    for ($j = $sep + 1; $j -lt $Lines.Count; $j++) {
+        $row = $Lines[$j]
+        if ([string]::IsNullOrWhiteSpace($row)) { continue }
+        $trim = $row.TrimStart()
+        if ($trim.StartsWith('-')) { continue }
+        if ($row.Length -le $starts[$idxId]) { continue }
+
+        $vals = @()
+        for ($c = 0; $c -lt $starts.Count; $c++) {
+            $s = $starts[$c]
+            $e = $row.Length
+            if (($c + 1) -lt $starts.Count) { $e = $starts[$c + 1] }
+            if ($e -gt $row.Length) { $e = $row.Length }
+            if ($s -ge $row.Length) { $vals += '' }
+            else { $vals += $row.Substring($s, $e - $s).Trim() }
+        }
+
+        $name = $vals[$idxName]
+        $id = $vals[$idxId]
+        $ver = $vals[$idxVer]
+        if ([string]::IsNullOrWhiteSpace($name)) { continue }
+        if ([string]::IsNullOrWhiteSpace($id)) { continue }
+        if ($id -match '\s') { continue }
+        $out += New-PackageInfo -Name $name -Version $ver -Id $id
+    }
+    return $out
+}
+
+function ConvertFrom-ManagerOutput {
+    param(
+        [string]$Format,
+        [string[]]$Lines
+    )
+    $out = @()
+    switch ($Format.ToLowerInvariant()) {
+        'npmjson'  { $out = ConvertFrom-NpmJson   -Text ($Lines -join "`n") }
+        'pnpmjson' { $out = ConvertFrom-PnpmJson  -Text ($Lines -join "`n") }
+        'pipxjson' { $out = ConvertFrom-PipxJson  -Text ($Lines -join "`n") }
+        'treeat'   { $out = ConvertFrom-TreeAt    -Lines $Lines }
+        'uvtext'   { $out = ConvertFrom-UvText    -Lines $Lines }
+        'cargo'    { $out = ConvertFrom-CargoList -Lines $Lines }
+        'gem'      { $out = ConvertFrom-GemList  -Lines $Lines }
+        'winget'   { $out = ConvertFrom-WingetTable -Lines $Lines }
+        'spaces'   { $out = ConvertFrom-SpacesTable -Lines $Lines }
+        default    { throw "Unknown format '$Format' in managers.txt" }
+    }
+    return @($out)
+}
+
+# ---------------------------------------------------------------------------
+# Fallback: read packages from disk when the command is not on PATH
+# ---------------------------------------------------------------------------
+
+function Find-DistInfoPackage {
+    param([string]$Folder, [string]$WantName)
+
+    $sp = Join-Path $Folder 'Lib\site-packages'
+    if (-not (Test-Path -LiteralPath $sp -PathType Container)) { return $null }
+
+    $want = ($WantName -replace '[-_.]+', '-').ToLowerInvariant()
+
+    foreach ($di in @(Get-ChildItem -LiteralPath $sp -Directory -Filter '*.dist-info' -ErrorAction SilentlyContinue)) {
+        $meta = Join-Path $di.FullName 'METADATA'
+        if (-not (Test-Path -LiteralPath $meta -PathType Leaf)) { continue }
+
+        $nm = ''
+        $ver = ''
+        foreach ($line in @(Get-Content -LiteralPath $meta -TotalCount 40 -ErrorAction SilentlyContinue)) {
+            if ($nm.Length -eq 0 -and $line -match '^Name:\s*(.+)$') { $nm = $Matches[1].Trim() }
+            elseif ($ver.Length -eq 0 -and $line -match '^Version:\s*(.+)$') { $ver = $Matches[1].Trim() }
+            if ($nm.Length -gt 0 -and $ver.Length -gt 0) { break }
+        }
+        if ($nm.Length -eq 0) { continue }
+
+        $norm = ($nm -replace '[-_.]+', '-').ToLowerInvariant()
+        if ($norm -eq $want) { return New-PackageInfo -Name $nm -Version $ver }
+    }
+    return $null
+}
+
+function Get-PackageInfoFromFolder {
+    param([string]$Folder)
+
+    # npm, pnpm, bun: each package folder has a package.json
+    $pkgJson = Join-Path $Folder 'package.json'
+    if (Test-Path -LiteralPath $pkgJson -PathType Leaf) {
+        try {
+            $raw = Get-Content -LiteralPath $pkgJson -Raw -ErrorAction Stop
+            $j = $raw | ConvertFrom-Json
+            $nm = ''
+            $np = $j.PSObject.Properties['name']
+            if ($null -ne $np -and $null -ne $np.Value) { $nm = [string]$np.Value }
+            $ver = ''
+            $vp = $j.PSObject.Properties['version']
+            if ($null -ne $vp -and $null -ne $vp.Value) { $ver = [string]$vp.Value }
+            if (-not [string]::IsNullOrWhiteSpace($nm)) {
+                return New-PackageInfo -Name $nm -Version $ver
+            }
+        }
+        catch { }
+        return $null
+    }
+
+    # pipx: the venv folder has pipx_metadata.json
+    $pipxMeta = Join-Path $Folder 'pipx_metadata.json'
+    if (Test-Path -LiteralPath $pipxMeta -PathType Leaf) {
+        try {
+            $raw = Get-Content -LiteralPath $pipxMeta -Raw -ErrorAction Stop
+            $j = $raw | ConvertFrom-Json
+            $mp = $j.PSObject.Properties['main_package']
+            if ($null -ne $mp -and $null -ne $mp.Value) {
+                $nm = ''
+                $ver = ''
+                $pp = $mp.Value.PSObject.Properties['package']
+                if ($null -ne $pp -and $null -ne $pp.Value) { $nm = [string]$pp.Value }
+                $vp = $mp.Value.PSObject.Properties['package_version']
+                if ($null -ne $vp -and $null -ne $vp.Value) { $ver = [string]$vp.Value }
+                if (-not [string]::IsNullOrWhiteSpace($nm)) {
+                    return New-PackageInfo -Name $nm -Version $ver
+                }
+            }
+        }
+        catch { }
+    }
+
+    $leaf = Split-Path -Path $Folder -Leaf
+
+    # uv tool: the tool folder has uv-receipt.toml
+    $receipt = Join-Path $Folder 'uv-receipt.toml'
