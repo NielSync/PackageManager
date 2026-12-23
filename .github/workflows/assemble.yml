@@ -15,7 +15,7 @@ jobs:
       - name: Join parts
         run: |
           python3 - <<'EOF'
-          import glob, base64, hashlib, sys
+          import glob, hashlib, sys
           def check(out, data, sha):
               got = hashlib.sha256(data).hexdigest()
               print(out, len(data), got, 'OK' if got == sha else 'BAD')
@@ -25,13 +25,8 @@ jobs:
           def join_text(prefix, out, sha):
               files = sorted(glob.glob('_parts/' + prefix + '.*'))
               check(out, b''.join(open(f, 'rb').read() for f in files), sha)
-          def join_b64(prefix, out, sha):
-              files = sorted(glob.glob('_parts/' + prefix + '.*'))
-              text = ''.join(''.join(open(f).read().split()) for f in files)
-              check(out, base64.b64decode(text), sha)
           join_text('a_ps1', 'PackageManager.ps1', 'f0cf2e1eb3b7f6f0438672df8e7df53adb6f1d784d403255f7b2cc2496998ae3')
           join_text('b_lic', 'LICENSE', '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986')
-          join_b64('c_zip', '/tmp/PackageManager.zip', '2c777a1c9770c7414a22e79e74fce129485e495b2064ac48d093ffef9aabacf9')
           EOF
           git config user.name NielSync
           git config user.email nielsync@gmail.com
@@ -39,6 +34,8 @@ jobs:
           git add PackageManager.ps1 LICENSE
           git commit -m "Join file parts [skip ci]" || true
           git push
+      - name: Build zip
+        run: zip -j /tmp/PackageManager.zip PackageManager.ps1 managers.txt Run-PackageManager.cmd
       - name: Upload zip to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
