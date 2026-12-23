@@ -1,0 +1,215 @@
+<#
+PackageManager.ps1
+
+One window to list, update and uninstall tools installed by different
+package managers on Windows.
+
+Usage:
+    powershell -ExecutionPolicy Bypass -File .\PackageManager.ps1
+
+Manager commands live in managers.txt next to this script.
+#>
+param(
+    [string]$ConfigPath = ''
+)
+
+Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
+
+Set-StrictMode -Version 2.0
+
+if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
+    $ConfigPath = Join-Path $PSScriptRoot 'managers.txt'
+}
+
+$script:Managers = @()
+$script:Tools = @()
+$script:Window = $null
+$script:ToolsGrid = $null
+$script:LogBox = $null
+$script:StatusText = $null
+$script:RefreshButton = $null
+$script:UpdateButton = $null
+$script:UninstallButton = $null
+
+# ---------------------------------------------------------------------------
+# Read managers.txt
+# ---------------------------------------------------------------------------
+
+function Read-ManagerConfig {
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "Command file not found: $Path"
+    }
+
+    $list = New-Object System.Collections.ArrayList
+    $cur = $null
+
+    foreach ($raw in (Get-Content -LiteralPath $Path)) {
+        $line = $raw.Trim()
+        if ($line.Length -eq 0) { continue }
+        if ($line.StartsWith('#')) { continue }
+
+        if ($line.StartsWith('[') -and $line.EndsWith(']')) {
+            if ($null -ne $cur) { [void]$list.Add($cur) }
+            $cur = @{
+                Id        = $line.Substring(1, $line.Length - 2).Trim()
+                Enabled   = $true
+                List      = ''
+                Update    = ''
+                Uninstall = ''
+                Format      = ''
+                Fallback    = ''
+                FallbackCmd = ''
+                Folder      = ''
+            }
+            continue
+        }
+
+        if ($null -eq $cur) { continue }
+
+        $pos = $line.IndexOf('=')
+        if ($pos -lt 1) { continue }
+
+        $key = $line.Substring(0, $pos).Trim().ToLowerInvariant()
+        $val = $line.Substring($pos + 1).Trim()
+
+        switch ($key) {
+            'enabled'   { $cur.Enabled = -not ($val -match '^(false|no|0)$') }
+            'list'      { $cur.List = $val }
+            'update'    { $cur.Update = $val }
+            'uninstall' { $cur.Uninstall = $val }
+            'format'    { $cur.Format = $val }
+            'fallback'    { $cur.Fallback = $val }
+            'fallbackcmd' { $cur.FallbackCmd = $val }
+            'folder'      { $cur.Folder = $val }
+        }
+    }
+
+    if ($null -ne $cur) { [void]$list.Add($cur) }
+    return $list.ToArray()
+}
+
+# ---------------------------------------------------------------------------
+# Parsers: turn manager output into package info
+# ---------------------------------------------------------------------------
+
+function New-PackageInfo {
+    param(
+        [string]$Name,
+        [string]$Version = '',
+        [string]$Id = ''
+    )
+    $n = $Name.Trim()
+    if ([string]::IsNullOrWhiteSpace($Id)) { $Id = $n }
+    return [pscustomobject]@{
+        Name    = $n
+        Version = ([string]$Version).Trim()
+        Id      = $Id.Trim()
+    }
+}
+
+function Get-JsonText {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    $a = $Text.IndexOf('{')
+    $b = $Text.IndexOf('[')
+    $start = -1
+    if ($a -ge 0 -and ($b -lt 0 -or $a -lt $b)) { $start = $a }
+    elseif ($b -ge 0) { $start = $b }
+    if ($start -lt 0) { return '' }
+    $endCurly = $Text.LastIndexOf('}')
+    $endSquare = $Text.LastIndexOf(']')
+    $end = $endCurly
+    if ($endSquare -gt $end) { $end = $endSquare }
+    if ($end -le $start) { return '' }
+    return $Text.Substring($start, $end - $start + 1)
+}
+
+function ConvertFrom-NpmJson {
+    param([string]$Text)
+    $out = @()
+    $jsonText = Get-JsonText -Text $Text
+    if ($jsonText.Length -eq 0) { return $out }
+    $json = $jsonText | ConvertFrom-Json
+    $deps = $json.PSObject.Properties['dependencies']
+    if ($null -eq $deps -or $null -eq $deps.Value) { return $out }
+    foreach ($p in $deps.Value.PSObject.Properties) {
+        $ver = ''
+        $vp = $p.Value.PSObject.Properties['version']
+        if ($null -ne $vp) { $ver = [string]$vp.Value }
+        $out += New-PackageInfo -Name $p.Name -Version $ver
+    }
+    return $out
+}
+
+function ConvertFrom-PnpmJson {
+    param([string]$Text)
+    $out = @()
+    $jsonText = Get-JsonText -Text $Text
+    if ($jsonText.Length -eq 0) { return $out }
+    $json = $jsonText | ConvertFrom-Json
+    foreach ($item in @($json)) {
+        if ($null -eq $item) { continue }
+        $deps = $item.PSObject.Properties['dependencies']
+        if ($null -eq $deps -or $null -eq $deps.Value) { continue }
+        foreach ($p in $deps.Value.PSObject.Properties) {
+            $ver = ''
+            $vp = $p.Value.PSObject.Properties['version']
+            if ($null -ne $vp) { $ver = [string]$vp.Value }
+            $out += New-PackageInfo -Name $p.Name -Version $ver
+        }
+    }
+    return $out
+}
+
+function ConvertFrom-PipxJson {
+    param([string]$Text)
+    $out = @()
+    $jsonText = Get-JsonText -Text $Text
+    if ($jsonText.Length -eq 0) { return $out }
+    $json = $jsonText | ConvertFrom-Json
+    $venvs = $json.PSObject.Properties['venvs']
+    if ($null -eq $venvs -or $null -eq $venvs.Value) { return $out }
+    foreach ($v in $venvs.Value.PSObject.Properties) {
+        $ver = ''
+        $meta = $v.Value.PSObject.Properties['metadata']
+        if ($null -ne $meta -and $null -ne $meta.Value) {
+            $mp = $meta.Value.PSObject.Properties['main_package']
+            if ($null -ne $mp -and $null -ne $mp.Value) {
+                $pv = $mp.Value.PSObject.Properties['package_version']
+                if ($null -ne $pv) { $ver = [string]$pv.Value }
+            }
+        }
+        $out += New-PackageInfo -Name $v.Name -Version $ver
+    }
+    return $out
+}
+
+function ConvertFrom-TreeAt {
+    param([string[]]$Lines)
+    $out = @()
+    foreach ($line in $Lines) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $t = $line.Trim()
+        if ($t -match 'node_modules') { continue }
+        # strip tree drawing characters
+        $t = $t -replace '^[\s\u2500-\u257F|`+\-]+', ''
+        $at = $t.LastIndexOf('@')
+        if ($at -le 0) { continue }
+        $name = $t.Substring(0, $at).Trim()
+        $ver = $t.Substring($at + 1).Trim()
+        if ($name.Length -eq 0) { continue }
+        if ($ver -notmatch '^[0-9]') { continue }
+        $out += New-PackageInfo -Name $name -Version $ver
+    }
+    return $out
+}
+
+function ConvertFrom-UvText {
+    param([string[]]$Lines)
+    $out = @()
+    foreach ($line in $Lines) {
+        if ([string]::IsNullOrWhite
