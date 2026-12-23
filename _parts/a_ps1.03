@@ -1,0 +1,194 @@
+    if (Test-Path -LiteralPath $receipt -PathType Leaf) {
+        $toolName = $leaf
+        try {
+            foreach ($line in @(Get-Content -LiteralPath $receipt -ErrorAction Stop)) {
+                if ($line -match 'name\s*=\s*"([^"]+)"') { $toolName = $Matches[1]; break }
+            }
+        }
+        catch { }
+        $di = Find-DistInfoPackage -Folder $Folder -WantName $toolName
+        if ($null -ne $di) { return $di }
+        return New-PackageInfo -Name $toolName -Version ''
+    }
+
+    # pipx venv without a metadata file: use the venv folder name
+    if (Test-Path -LiteralPath (Join-Path $Folder 'pyvenv.cfg') -PathType Leaf) {
+        $di = Find-DistInfoPackage -Folder $Folder -WantName $leaf
+        if ($null -ne $di) { return $di }
+        return New-PackageInfo -Name $leaf -Version ''
+    }
+
+    # gem: folder name looks like "rails-7.1.0"
+    if ($leaf -match '^(.+)-([0-9][0-9A-Za-z.+\-]*)$') {
+        return New-PackageInfo -Name $Matches[1] -Version $Matches[2]
+    }
+    return $null
+}
+
+function Get-PackagesFromSpecialFolder {
+    param([string]$DirPath)
+
+    $leaf = Split-Path -Path $DirPath -Leaf
+    $out = @()
+
+    # cargo: the .cargo folder has .crates2.json with all installed packages
+    $crates = Join-Path $DirPath '.crates2.json'
+    if (Test-Path -LiteralPath $crates -PathType Leaf) {
+        try {
+            $j = (Get-Content -LiteralPath $crates -Raw -ErrorAction Stop) | ConvertFrom-Json
+            $inst = $j.PSObject.Properties['installs']
+            if ($null -ne $inst -and $null -ne $inst.Value) {
+                foreach ($p in $inst.Value.PSObject.Properties) {
+                    if ($p.Name -match '^(.+)\s+v?([0-9][^\s]*)\s*\(') {
+                        $out += New-PackageInfo -Name $Matches[1] -Version $Matches[2]
+                    }
+                }
+            }
+        }
+        catch { }
+        return @($out)
+    }
+
+    # dotnet: .dotnet\tools\.store\<name>\<version>
+    if ($leaf -eq '.store' -and $DirPath -match '\\\.dotnet\\tools\\\.store$') {
+        foreach ($pkgDir in @(Get-ChildItem -LiteralPath $DirPath -Directory -ErrorAction SilentlyContinue)) {
+            $vers = @(Get-ChildItem -LiteralPath $pkgDir.FullName -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+            $ver = ''
+            if ($vers.Count -gt 0) { $ver = $vers[0].Name }
+            $out += New-PackageInfo -Name $pkgDir.Name -Version $ver
+        }
+        return @($out)
+    }
+
+    # scoop: scoop\apps\<name>\<version> (skip the "current" link)
+    if ($DirPath -match '\\scoop\\apps$') {
+        foreach ($appDir in @(Get-ChildItem -LiteralPath $DirPath -Directory -ErrorAction SilentlyContinue)) {
+            $vers = @(Get-ChildItem -LiteralPath $appDir.FullName -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -ne 'current' } | Sort-Object Name -Descending)
+            $ver = ''
+            if ($vers.Count -gt 0) { $ver = $vers[0].Name }
+            $out += New-PackageInfo -Name $appDir.Name -Version $ver
+        }
+        return @($out)
+    }
+
+    # winget portable packages: WinGet\Packages\<Id>_<version>_...
+    if ($DirPath -match '\\WinGet\\Packages$') {
+        foreach ($pkgDir in @(Get-ChildItem -LiteralPath $DirPath -Directory -ErrorAction SilentlyContinue)) {
+            $parts = @($pkgDir.Name -split '_')
+            if ($parts.Count -lt 2) { continue }
+            $out += New-PackageInfo -Name $parts[0] -Version $parts[1]
+        }
+        return @($out)
+    }
+
+    return $null
+}
+
+function Get-FallbackPackages {
+    param([string]$Pattern)
+
+    $out = @()
+    $seen = @{}
+    $expanded = [Environment]::ExpandEnvironmentVariables($Pattern)
+
+    foreach ($part in ($expanded -split ';')) {
+        $p = $part.Trim()
+        if ($p.Length -eq 0) { continue }
+
+        foreach ($d in @(Resolve-Path -Path $p -ErrorAction SilentlyContinue)) {
+            $dirPath = $d.Path
+            if (-not (Test-Path -LiteralPath $dirPath -PathType Container)) { continue }
+
+            $special = @(Get-PackagesFromSpecialFolder -DirPath $dirPath | Where-Object { $null -ne $_ })
+            if ($special.Count -gt 0) {
+                foreach ($info in $special) {
+                    $key = ([string]$info.Name).ToLowerInvariant()
+                    if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $out += $info }
+                }
+                continue
+            }
+
+            foreach ($sub in @(Get-ChildItem -LiteralPath $dirPath -Directory -ErrorAction SilentlyContinue)) {
+                $info = Get-PackageInfoFromFolder -Folder $sub.FullName
+
+                # scoped npm name folder, for example @anthropic-ai\claude-code
+                if ($null -eq $info -and $sub.Name.StartsWith('@')) {
+                    foreach ($sc in @(Get-ChildItem -LiteralPath $sub.FullName -Directory -ErrorAction SilentlyContinue)) {
+                        $si = Get-PackageInfoFromFolder -Folder $sc.FullName
+                        if ($null -ne $si) {
+                            $key = ([string]$si.Name).ToLowerInvariant()
+                            if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $out += $si }
+                        }
+                    }
+                    continue
+                }
+
+                if ($null -ne $info) {
+                    $key = ([string]$info.Name).ToLowerInvariant()
+                    if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $out += $info }
+                }
+            }
+        }
+    }
+    return $out
+}
+
+function Set-CommandExe {
+    param([string]$Command, [string]$Id, [string]$Exe)
+
+    if ([string]::IsNullOrWhiteSpace($Command)) { return $Command }
+    $safeExe = $Exe.Replace('$', '$$')
+    return [regex]::Replace($Command, '^\s*' + [regex]::Escape($Id) + '(?=\s|$)', $safeExe)
+}
+
+function Resolve-FallbackExe {
+    param([string]$Pattern)
+
+    $expanded = [Environment]::ExpandEnvironmentVariables($Pattern)
+    foreach ($part in ($expanded -split ';')) {
+        $p = $part.Trim()
+        if ($p.Length -eq 0) { continue }
+        foreach ($hit in @(Resolve-Path -Path $p -ErrorAction SilentlyContinue)) {
+            if (Test-Path -LiteralPath $hit.Path -PathType Leaf) { return [string]$hit.Path }
+        }
+    }
+    return ''
+}
+
+# ---------------------------------------------------------------------------
+# Collect tools from all managers
+# ---------------------------------------------------------------------------
+
+function Add-ToolEntries {
+    param($Tools, $Manager, [string]$Id, $Packages)
+
+    foreach ($p in @($Packages)) {
+        if ($null -eq $p) { continue }
+
+        $safeName = ([string]$p.Name).Replace('"', '`"')
+        $safeId = ([string]$p.Id).Replace('"', '`"')
+
+        $upd = ''
+        $un = ''
+        if (-not [string]::IsNullOrWhiteSpace($Manager.Update)) {
+            $upd = ([string]$Manager.Update).Replace('{name}', $safeName).Replace('{id}', $safeId)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Manager.Uninstall)) {
+            $un = ([string]$Manager.Uninstall).Replace('{name}', $safeName).Replace('{id}', $safeId)
+        }
+
+        [void]$Tools.Add([pscustomobject]@{
+            Manager      = $Id
+            Name         = [string]$p.Name
+            Version      = [string]$p.Version
+            Id           = [string]$p.Id
+            UpdateCmd    = $upd
+            UninstallCmd = $un
+        })
+    }
+}
+
+function Get-PackageList {
+    param($Managers)
+
