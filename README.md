@@ -1,6 +1,6 @@
 # Package Manager
 
-One window to list, update and uninstall coding tools that were installed by different package managers on Windows.
+One window to list, update and uninstall tools that were installed by different package managers on Windows.
 
 The window shows one list with all tools. You can select a tool and press **Update Selected** or **Uninstall Selected**. The window asks you to confirm before it uninstalls a tool.
 
